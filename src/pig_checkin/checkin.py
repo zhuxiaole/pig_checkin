@@ -42,20 +42,28 @@ def parse_cookies_str(cookie_str: str) -> dict:
 def is_cloudflare_challenge(text: str, status_code: int = 200) -> bool:
     if status_code in (403, 503):
         return True
-    signals = ["cf-turnstile-wrapper", "cf-turnstile-response", "<title>Just a moment...</title>", "<title>Checking your browser...</title>"]
+    if _CF_CHALLENGE_TITLE.search(text):
+        return True
+    signals = ["cf-turnstile-wrapper", "cf-turnstile-response"]
     return any(sig in text for sig in signals)
+
+# Cloudflare 挑战页的标题随浏览器语言变（中文是「请稍候…」），只认英文标题会把
+# 中文挑战页当成正常页面，于是「过盾成功」的假象一路带到签到步骤。
+_CF_CHALLENGE_TITLE = re.compile(
+    r"<title>\s*(?:Just a moment|Checking your browser|请稍候|請稍候|检查站点连接是否安全|正在验证)"
+    r"[^<]*</title>", re.IGNORECASE)
 
 # 真正的拦截页特征：正常的签到页正文里也会出现 cf-turnstile-response（表单字段），
 # 只看这个字符串会把「已经通过验证的正常页面」误判成还在验证。
 _HARD_VERIFY_SIGNALS = (
-    "<title>Just a moment...</title>",
-    "<title>Checking your browser...</title>",
     "attendance-card--verify",
     "dev8133_cloudflare",
 )
 
 def _page_still_verifying(content: str) -> bool:
-    return any(sig in content for sig in _HARD_VERIFY_SIGNALS) or "</body" not in content
+    return (any(sig in content for sig in _HARD_VERIFY_SIGNALS)
+            or _CF_CHALLENGE_TITLE.search(content) is not None
+            or "</body" not in content)
 
 # Cloudflare 把当前网络判为高风险时，Turnstile 控件会一直转圈、永不下发令牌。
 # 这种情况换无头/有头都一样，别再浪费第二次 35 秒。
@@ -96,6 +104,8 @@ _FETCH_SIGN_FORM_JS = """(async function(payload){
 
 _xvfb_lock = threading.Lock()
 _browser_lock = threading.Lock()
+# 最近一次过盾所用浏览器的真实 UA；cf_clearance 与它绑定，后续 requests 必须跟着换
+_last_browser_ua = None
 
 def ensure_xvfb() -> bool:
     """无 DISPLAY 的 Linux/Docker 环境自动拉起 Xvfb 供有头浏览器渲染；失败则回退无头模式。"""
@@ -212,10 +222,11 @@ def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool 
 
             # 必须先注入 Cookie 再首次导航：否则站点会先种下 host-only 的同名 Cookie（saltkey/sid），
             # 和注入的 .domain 版本共存，服务端读到错的那个 saltkey，直接判定未登录跳登录页。
+            # 但 cf_clearance 除外：带上环境不匹配/过期的盾牌，Cloudflare 反而判得更严（实测过不了）。
             if cookies:
                 await browser.cookies.set_all([
                     network.CookieParam(name=k, value=v, domain=cookie_domain, path="/")
-                    for k, v in cookies.items()
+                    for k, v in cookies.items() if k != "cf_clearance"
                 ])
             page = await browser.get(url)
 
@@ -234,22 +245,27 @@ def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool 
                     break
                 if not _page_still_verifying(content):
                     break
-                # 控件在、页面已加载完、15 秒仍吐不出令牌 = Cloudflare 拒绝，换模式也没用，直接收工
-                pending = await page.evaluate("""(function(){
-                    var i = document.querySelector('input[name="cf-turnstile-response"]');
-                    if (!i || i.value) return 0;
-                    return document.readyState === 'complete' ? 1 : 0;
-                })()""")
+                # 站点内嵌 Turnstile 控件、页面已加载完、15 秒仍吐不出令牌 = Cloudflare 拒绝下发令牌。
+                # 但 CF 自己的托管挑战页（<title>请稍候…</title>）不算——那页要点复选框才放行，
+                # 一直在「验证中」是正常的，按这判会把它误杀。
+                pending = 0
+                if not _CF_CHALLENGE_TITLE.search(content):
+                    pending = await page.evaluate("""(function(){
+                        var i = document.querySelector('input[name="cf-turnstile-response"]');
+                        if (!i || i.value) return 0;
+                        return document.readyState === 'complete' ? 1 : 0;
+                    })()""")
                 if pending:
                     stuck_since = stuck_since or time.monotonic()
                     if time.monotonic() - stuck_since >= 15:
                         logger.error("[zendriver] Turnstile 控件一直停在验证中，Cloudflare 拒绝下发令牌")
                         return False, _CF_REFUSED_MSG, {}
-                # verify_cf 只对 ShadowRoot 型 CF 挑战有效，对 <div id=turnstile> 这类插件型控件纯等 6 秒
+                # 托管挑战（<title>请稍候…</title> 那种）的复选框出现时间不定，
+                # 所以每轮都试一次点击，而不是只试第一轮
                 if not verify_tried:
                     verify_tried = True
                     try:
-                        await page.verify_cf(click_delay=2, timeout=6)
+                        await page.verify_cf(click_delay=2, timeout=4)
                         continue
                     except Exception:
                         pass
@@ -351,6 +367,12 @@ def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool 
 
             all_cookies = await browser.cookies.get_all()
             new_cookies = {c.name: c.value for c in all_cookies}
+            # cf_clearance 与 UA/IP 绑定：后续 requests 必须用浏览器的真实 UA，否则照样 403
+            global _last_browser_ua
+            try:
+                _last_browser_ua = await page.evaluate("navigator.userAgent")
+            except Exception:
+                _last_browser_ua = None
             logger.info("[zendriver] 页面加载完毕，已获取新会话状态及 %d 个 Cookies", len(new_cookies))
             return True, content, new_cookies
         finally:
@@ -527,6 +549,9 @@ def checkin_discuz_dsu_paulsign(site_dict: dict, tpl: dict) -> tuple[bool, str]:
             return False, f"检测到 Cloudflare 防护，且浏览器绕过失败: {content}"
         logger.info("[%s] 浏览器成功通过 Cloudflare 质询，已更新会话凭据", site_label)
         session.cookies.update(new_cookies)
+        if _last_browser_ua:
+            # cf_clearance 绑定 UA：还用固定 Chrome UA 会被 CF 判 403
+            session.headers["User-Agent"] = _last_browser_ua
         _persist_site_cookies_merge(site_dict.get("id"), new_cookies)
         # 浏览器里已经带着 Turnstile 令牌把签到表单提交掉了，content 就是结果页（此时页面已无签到表单）
         soup_c = BeautifulSoup(content, "html.parser")
@@ -758,6 +783,9 @@ def checkin_nexusphp(site_dict: dict, tpl: dict) -> tuple[bool, str]:
             return False, f"检测到 Cloudflare 防护，且浏览器绕过失败: {content}"
         logger.info("[%s] 浏览器成功通过 Cloudflare 质询，已更新会话凭据", site_name)
         session.cookies.update(new_cookies)
+        if _last_browser_ua:
+            # cf_clearance 绑定 UA：还用固定 Chrome UA 会被 CF 判 403
+            session.headers["User-Agent"] = _last_browser_ua
         _persist_site_cookies_merge(site_dict.get("id"), new_cookies)
         if "attendance-card--done" in content or "今天已经签到" in content:
             res_text = content

@@ -961,7 +961,7 @@ def test_turnstile_form_submit_payload():
     from unittest.mock import patch
     from pig_checkin.checkin import (
         _SUBMIT_TURNSTILE_FORM_JS, _FETCH_SIGN_FORM_JS,
-        _page_still_verifying, solve_with_zendriver,
+        _page_still_verifying, is_cloudflare_challenge, solve_with_zendriver,
     )
 
     # 表单型 Turnstile 的提交脚本要自动勾选未选中的单选组，否则服务端报「心情不正确」
@@ -976,6 +976,13 @@ def test_turnstile_form_submit_payload():
     assert _page_still_verifying(ok_page) is False
     assert _page_still_verifying("<html><head><title>Just a moment...</title></head></html>") is True
     assert _page_still_verifying("<html><body>attendance-card--verify</body></html>") is True
+    # CF 挑战页标题随语言变：中文「请稍候…」曾漏判，导致拿挑战页当签到页解析
+    assert _page_still_verifying(
+        '<html><head><title>请稍候…</title></head><body>x</body></html>') is True
+    assert is_cloudflare_challenge(
+        '<html><head><title>请稍候…</title></head><body>x</body></html>') is True
+    assert is_cloudflare_challenge(
+        '<html><head><title>每日签到</title></head><body>x</body></html>') is False
 
     # 有桌面/Xvfb 时只用有头跑一次；submit_payload 必须一路透传给浏览器
     calls = []
