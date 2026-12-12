@@ -231,7 +231,8 @@ templates:
     flow: yysub
     auth_type: password
     auth_label: 账号 & 密码认证
-    default_domain: https://yysub.cc
+    # 裸域 301 到 www：requests 会把 POST 降级成 GET，登录体丢失后服务端报「帐号不能为空」
+    default_domain: https://www.yysub.cc
     cookie_placeholder: （可选）若有需要可填写 Cookie
 
   # PeerGo 系站点用个人 API Key 走它给自动化工具准备的接口，不需要 Cookie。

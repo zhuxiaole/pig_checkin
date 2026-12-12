@@ -1000,6 +1000,60 @@ def test_turnstile_form_submit_payload():
         assert calls[0][1] is payload
 
 
+def test_yysub_login_survives_www_redirect():
+    """人人字幕组：裸域 301 到 www 会把 POST 降级成 GET（登录体丢失，服务端报「帐号不能为空」），
+    必须向跳转后的最终地址重新 POST 一次。"""
+    import requests
+    from pig_checkin.checkin import checkin_yysub
+
+    tpl = tl.get_template("yyets")
+    assert tpl["default_domain"].endswith("//www.yysub.cc"), "默认域名要带 www，避免那次 301"
+
+    class Resp:
+        def __init__(self, payload, url="", history=()):
+            self._payload = payload
+            self.status_code = 200
+            self.url = url
+            self.history = list(history)
+            self.text = __import__("json").dumps(payload)
+            self.content = self.text.encode("utf-8")
+            self.headers = {"Content-Type": "application/json"}
+
+        def json(self):
+            return self._payload
+
+    posts = []
+    orig_post, orig_get = requests.Session.post, requests.Session.get
+    try:
+        def fake_post(self, url, data=None, **kw):
+            posts.append((url, dict(data or {})))
+            if len(posts) == 1:
+                # 第一次：裸域被 301 到 www，requests 已把 POST 降级成 GET → 服务端只看到空表单
+                return Resp({"status": 0, "info": "帐号不能为空。"},
+                            url="https://www.yysub.cc/User/Login/ajaxLogin",
+                            history=[type("H", (), {"status_code": 301})()])
+            return Resp({"status": 1, "info": "登录成功！", "data": {"url_back": "/user/user/"}})
+
+        def fake_get(self, url, **kw):
+            return Resp({"status": 1, "info": "",
+                         "data": {"userinfo": {"nickname": "猪小乐", "point": "1177"},
+                                  "usercount": {"cont_login": "1378"}}})
+
+        requests.Session.post = fake_post
+        requests.Session.get = fake_get
+
+        site = {"domain": "https://yysub.cc", "username": "猪小乐", "password": "pw", "cookies": ""}
+        ok, msg = checkin_yysub(site, tpl)
+    finally:
+        requests.Session.post, requests.Session.get = orig_post, orig_get
+
+    assert len(posts) == 2, f"跳转后应重新 POST 一次，实际 {len(posts)} 次"
+    assert posts[0][0].startswith("https://yysub.cc/"), posts[0][0]
+    assert posts[1][0] == "https://www.yysub.cc/User/Login/ajaxLogin", "必须 POST 到跳转后的最终地址"
+    assert posts[1][1]["account"] == "猪小乐"
+    assert ok is True and "登录成功" in msg, msg
+
+
 def test_smart_cookie_merge_and_persistence():
     """过盾后自动增量更新站点 Cookies，且 CookieCloud 定时同步时智能保留本地已有 cf_clearance。"""
     from pig_checkin.checkin import _persist_site_cookies_merge, parse_cookies_str

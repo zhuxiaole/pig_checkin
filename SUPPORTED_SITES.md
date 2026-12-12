@@ -28,7 +28,7 @@
 | **憨憨** | `https://hhanclub.net` | `hhanclub` | NexusPHP (`/attendance.php`) | Cookies 认证 | ✔ 自动穿透 |
 | **Depth Studio** | `https://dstudio.me` | `dstudio` | NexusPHP (`/attendance.php`) | Cookies 认证 | ✔ 自动穿透 |
 | **BTSchool** | `https://pt.btschool.club` | `btschool` | NexusPHP (`/index.php?action=addbonus`) | Cookies 认证 | - |
-| **人人字幕组** | `https://yysub.cc` | `yyets` | 原生 API (`/User/Login/ajaxLogin`) | 账号密码认证 | - |
+| **人人字幕组** | `https://www.yysub.cc` | `yyets` | 原生 API (`/User/Login/ajaxLogin`) | 账号密码认证 | - |
 
 ---
 
@@ -181,6 +181,9 @@ BTSchool 同属 NexusPHP，但走的是老版「每日领取魔力」入口 `/in
 | ⓪ 凭据校验 | — | `username` 或 `cookies` 至少配置其一，否则直接返回失败 |
 | ① 登录（可选，有账号密码时执行） | `POST {domain}/User/Login/ajaxLogin` | **Header**：`User-Agent`、`Referer={domain}/user/login`、`Origin={domain}`、`X-Requested-With: XMLHttpRequest`、`Accept: application/json, text/javascript, */*; q=0.01`<br>**Body**：`account`、`email`（均填账号）、`password`、`remember=1` |
 | ② 查询用户信息 | `GET {domain}/user/login/getCurUserTopInfo` | 复用步骤①会话 Cookie；依赖上一步返回的登录态 |
+
+> ⚠ **域名必须带 `www`**：裸域 `yysub.cc` 会 301 到 `www.yysub.cc`，而 requests 在 301 时会把 POST 降级成 GET、丢掉登录体，服务端于是返回「帐号不能为空。」
+> 代码里两种情况都兜住了：默认域名用 www，且登录响应发生跳转时会自动向最终地址重新 POST 一次。
 
 **是否签到成功 / 登录成功**（依据返回 JSON）：
 

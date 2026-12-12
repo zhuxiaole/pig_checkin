@@ -691,6 +691,11 @@ def checkin_yysub(site_dict: dict, tpl: dict) -> tuple[bool, str]:
         logger.info("[%s] 发起 POST 用户登录: %s (账号: %s)", site_name, login_url, username)
         try:
             res_login = session.post(login_url, data=login_data, timeout=REQUEST_TIMEOUT)
+            if res_login.history:
+                # 站点 301 到 www 时 requests 会把 POST 降级成 GET，请求体直接丢掉，
+                # 服务端只看到空表单 → 报「帐号不能为空」。重新 POST 到最终地址。
+                logger.info("[%s] 登录地址发生跳转 (%s)，改向最终地址重新提交", site_name, res_login.url)
+                res_login = session.post(res_login.url, data=login_data, timeout=REQUEST_TIMEOUT)
             try:
                 login_json = res_login.json()
             except Exception:
