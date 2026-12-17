@@ -188,8 +188,18 @@ def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool 
         has_xvfb = ensure_xvfb()
         exe = find_browser_executable()
 
+        # 顺手把 zendriver 版本打进日志：排查「Failed to connect to browser」时，
+        # 老版本（≤0.17）子进程的 stdout/stderr 管道没被读会导致 Chromium 卡死，
+        # 一眼就能看出跑的是不是已修好的版本
+        try:
+            from importlib.metadata import version as _pkg_version
+            zd_version = _pkg_version("zendriver")
+        except Exception:
+            zd_version = getattr(zd, "__version__", "?")
+
         mode_str = "无头浏览器" if headless else ("有头浏览器 (Xvfb虚拟桌面)" if has_xvfb else "有头浏览器")
-        logger.info("[zendriver] 启动%s: %s (超时限制: %d 秒)", mode_str, exe or "系统默认Chrome", BROWSER_TIMEOUT)
+        logger.info("[zendriver] 启动%s (zendriver %s): %s (超时限制: %d 秒)",
+                    mode_str, zd_version, exe or "系统默认Chrome", BROWSER_TIMEOUT)
 
         browser_args = [
             "--window-size=1920,1080",
@@ -594,11 +604,23 @@ def checkin_discuz_dsu_paulsign(site_dict: dict, tpl: dict) -> tuple[bool, str]:
         formhash_input = soup.find("input", {"name": tpl["formhash_field"]})
         formhash = formhash_input.get("value") if formhash_input else None
 
-    # 今日已签到判定（表单型站点）：签到表单和令牌都消失才算打过卡。
+    # 表单型站点优先取签到表单自己的 formhash（页面顶部的搜索框/登录框也带同名 formhash）
+    if not url_token_flow and has_sign_form:
+        sign_form = soup.find("form", {"id": "qiandao"})
+        if sign_form is None:
+            qdxq = soup.find("input", {"name": "qdxq"})
+            sign_form = qdxq.find_parent("form") if qdxq else None
+        if sign_form is not None:
+            fh_input = sign_form.find("input", {"name": tpl["formhash_field"]})
+            if fh_input and fh_input.get("value"):
+                formhash = fh_input.get("value")
+
+    # 今日已签到判定（表单型站点）：签到表单消失 + 页面出现已签到文案。
+    # 不能把「formhash 存在」算进来——已签到页面的搜索框里也有 formhash。
     # 令牌在 URL 的站（多看）不算——打卡后令牌照样留在按钮里，只能问服务端。
-    if (not url_token_flow and not has_sign_form and not formhash
+    if (not url_token_flow and not has_sign_form
             and _contains_any(res_text, tpl["already_signed_page_keywords"])):
-        logger.info("[%s] 用户 [%s] 今日已完成签到 (无待提交表单/令牌)，无需重复签到", site_label, user_name)
+        logger.info("[%s] 用户 [%s] 今日已完成签到 (无待提交表单)，无需重复签到", site_label, user_name)
         return True, f"用户 [{user_name}] 今日已签到过，无需重复签到"
 
     if not formhash:

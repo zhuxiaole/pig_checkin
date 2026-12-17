@@ -380,6 +380,41 @@ def test_discuz_dsu_paulsign_path_unchanged():
     assert sent["formhash"] == "a1b2c3d4" and sent["qdxq"] == "kx"
 
 
+def test_discuz_already_signed_with_search_formhash():
+    """回归（国语视界）：已签到页没有签到表单，但顶栏搜索框里仍有 formhash，
+    不能因此当成「未签到」去 POST（会被服务端拒「请先完成人机安全验证」）。"""
+    import requests
+    from pig_checkin.checkin import checkin_discuz_dsu_paulsign
+
+    tpl = tl.get_template("cnlang")
+    html = ('<html><body><script>var discuz_uid = 22775;</script>'
+            '<a href="home.php?mod=spacecp">zhuxiaole</a>'
+            '<form id="scbar_form"><input type="hidden" name="formhash" value="searchfh"></form>'
+            '<div class="alert_info">您今天已经签到过了或者签到时间还未开始, 您累计已签到: 5 天</div>'
+            '</body></html>')
+
+    class Resp:
+        status_code = 200
+        text = html
+        content = html.encode("utf-8")
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        def json(self):
+            raise ValueError("not json")
+
+    posted = []
+    orig_get, orig_post = requests.Session.get, requests.Session.post
+    try:
+        requests.Session.get = lambda self, url, **kw: Resp()
+        requests.Session.post = lambda self, url, **kw: posted.append(kw.get("data")) or Resp()
+        ok, msg = checkin_discuz_dsu_paulsign({"domain": "https://cnlang.org", "cookies": "x=y"}, tpl)
+    finally:
+        requests.Session.get, requests.Session.post = orig_get, orig_post
+
+    assert ok is True and "今日已签到" in msg, msg
+    assert posted == [], "已签到页面不该再发签到 POST"
+
+
 def test_discuz_token_in_url_placeholder():
     """多看（zqlj_sign）：令牌在 URL 上而不是表单字段，且页面里还有个登录表单的 formhash 干扰。"""
     import requests
