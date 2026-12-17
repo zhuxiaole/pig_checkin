@@ -17,7 +17,7 @@ dependencies = [
     "pyyaml>=6.0.2",
     "requests>=2.34.2",
     "uvicorn[standard]>=0.54.0",
-    "zendriver>=0.17.1",
+    "zendriver>=0.20.1",
 ]
 
 [project.scripts]
