@@ -178,6 +178,23 @@ def solve_with_zendriver(url: str, cookies: dict = None, submit_payload: dict = 
         return _solve_with_zendriver_locked(url, cookies, headless, submit_payload)
 
 
+def _browser_args(headless: bool, has_xvfb: bool) -> list[str]:
+    args = [
+        "--window-size=1920,1080",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    if sys.platform == "linux":
+        # 容器内以 root 运行必需；缺了这两项 Chromium 会直接起不来（DevTools 端口永不监听）
+        args += ["--no-zygote", "--disable-setuid-sandbox"]
+    if headless or has_xvfb:
+        # 无头 / Xvfb 虚拟屏都没有真实 GPU，不禁用 GPU 加速 Chromium 同样会卡死起不来
+        args.append("--disable-gpu")
+    return args
+
+
 def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool = True,
                                  submit_payload: dict = None) -> tuple[bool, str, dict]:
     import asyncio
@@ -201,19 +218,7 @@ def _solve_with_zendriver_locked(url: str, cookies: dict = None, headless: bool 
         logger.info("[zendriver] 启动%s (zendriver %s): %s (超时限制: %d 秒)",
                     mode_str, zd_version, exe or "系统默认Chrome", BROWSER_TIMEOUT)
 
-        browser_args = [
-            "--window-size=1920,1080",
-            "--disable-dev-shm-usage",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-blink-features=AutomationControlled",
-        ]
-        if sys.platform == "linux":
-            # 容器内以 root 运行必需；缺了这两项 Chromium 会直接起不来（DevTools 端口永不监听）
-            browser_args += ["--no-zygote", "--disable-setuid-sandbox"]
-        if headless or has_xvfb:
-            # 无头 / Xvfb 虚拟屏都没有真实 GPU，不禁用 GPU 加速 Chromium 同样会卡死起不来
-            browser_args.append("--disable-gpu")
+        browser_args = _browser_args(headless, has_xvfb)
 
         browser = None
         try:
@@ -680,6 +685,144 @@ def checkin_discuz_dsu_paulsign(site_dict: dict, tpl: dict) -> tuple[bool, str]:
         logger.error("[%s] 提交签到请求失败: %s", site_label, e)
         return False, f"签到请求提交失败: {e}"
 
+def _yysub_result(site_name: str, username: str, tpl: dict, info_json: dict) -> tuple[bool, str]:
+    """解析 yysub 的 getCurUserTopInfo 返回，判定登录（即签到）是否成功。"""
+    status = info_json.get("status")
+    if status in tpl["unauth_status"]:
+        return False, "未登录或登录会话已失效 (status: 4001)"
+
+    data = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
+    usercount = data.get("usercount") if isinstance(data.get("usercount"), dict) else {}
+    userinfo = data.get("userinfo") if isinstance(data.get("userinfo"), dict) else {}
+
+    cont_login = usercount.get("cont_login")
+    point = userinfo.get("point")
+    nickname = userinfo.get("nickname") or username or "用户"
+
+    if any(_dig(info_json, field) is not None for field in tpl["success_fields"]):
+        msg = f"登录成功，用户 [{nickname}] 连续登录: {cont_login if cont_login is not None else '未知'} 天，人人钻: {point if point is not None else '未知'}"
+        logger.info("[%s] %s", site_name, msg)
+        return True, msg
+    if status in tpl["ok_status"] or "uid" in str(data):
+        msg = f"登录成功 (返回状态: {status})"
+        logger.info("[%s] %s", site_name, msg)
+        return True, msg
+    msg = info_json.get("info") or f"未知状态码: {status}"
+    return False, f"获取用户信息失败: {msg}"
+
+
+def _yysub_browser_login(domain: str, tpl: dict, username: str, password: str) -> tuple[bool, str, dict, dict]:
+    """yysub 登录页已加 Cloudflare Turnstile：用真实浏览器等令牌、带令牌登录并拉取用户信息。"""
+    import asyncio
+    with _browser_lock:
+        env_headless = os.environ.get("PIG_HEADLESS")
+        if env_headless is not None:
+            headless = env_headless.lower() not in ("0", "false", "no")
+        else:
+            headless = not _can_run_headed()
+
+        async def _async():
+            import zendriver as zd
+            has_xvfb = ensure_xvfb()
+            exe = find_browser_executable()
+            browser = None
+            try:
+                browser = await zd.start(
+                    browser_executable_path=exe,
+                    headless=headless,
+                    sandbox=False,
+                    lang="zh-CN",
+                    browser_connection_max_tries=60,
+                    browser_connection_timeout=0.5,
+                    browser_args=_browser_args(headless, has_xvfb),
+                )
+                page = await browser.get(f"{domain}/user/login")
+                logger.info("[zendriver] 已打开人人字幕登录页，等待 Turnstile 令牌...")
+                token = ""
+                for _ in range(30):
+                    await asyncio.sleep(2)
+                    token = await page.evaluate("""(function(){
+                        if (typeof _getTurnstileToken === 'function') {
+                            var t = _getTurnstileToken(); if (t) return t;
+                        }
+                        var el = document.querySelector('input[name="cf-turnstile-response"]');
+                        return el ? (el.value || '') : '';
+                    })()""") or ""
+                    if token:
+                        break
+                    try:
+                        rect = await page.evaluate("""(function(){
+                            var fs = document.querySelectorAll('iframe'), best = null;
+                            for (var i = 0; i < fs.length; i++) {
+                                var r = fs[i].getBoundingClientRect();
+                                if (r.width > 60 && r.height > 20 && (!best || r.width * r.height > best.w * best.h))
+                                    best = {x: r.x, y: r.y, w: r.width, h: r.height};
+                            }
+                            return best;
+                        })()""")
+                        if rect:
+                            await page.mouse_click(rect["x"] + 25, rect["y"] + rect["h"] / 2)
+                    except Exception:
+                        pass
+                if not token:
+                    return False, "登录页人机验证超时（未拿到 Turnstile 令牌）", {}, {}
+
+                payload = {
+                    k: str(v).replace("{username}", username).replace("{password}", password)
+                    for k, v in tpl["login_body"].items()
+                }
+                payload["turnstile_token"] = token
+                login_text = await page.evaluate(
+                    """(async function(payload){
+                        var body = new URLSearchParams();
+                        Object.keys(payload).forEach(function(k){ body.append(k, payload[k]); });
+                        var r = await fetch('/User/Login/ajaxLogin', {method: 'POST', body: body,
+                            headers: {'X-Requested-With': 'XMLHttpRequest'}, credentials: 'include'});
+                        return await r.text();
+                    })(%s)""" % json.dumps(payload, ensure_ascii=False),
+                    await_promise=True,
+                )
+                try:
+                    login_json = json.loads(login_text) if isinstance(login_text, str) else {}
+                except Exception:
+                    login_json = {}
+                if (not isinstance(login_json, dict) or login_json.get("status") in tpl["login_fail_status"]
+                        or login_json.get("status") is None):
+                    err_msg = (login_json or {}).get("info") if isinstance(login_json, dict) else ""
+                    return False, f"登录失败: {err_msg or '账号或密码错误'}", {}, {}
+
+                info_text = await page.evaluate(
+                    """(async function(){
+                        var r = await fetch('/user/login/getCurUserTopInfo',
+                            {headers: {'X-Requested-With': 'XMLHttpRequest'}, credentials: 'include'});
+                        return await r.text();
+                    })()""",
+                    await_promise=True,
+                )
+                try:
+                    info_json = json.loads(info_text) if isinstance(info_text, str) else {}
+                except Exception:
+                    info_json = {}
+                cookies = {c.name: c.value for c in await browser.cookies.get_all()}
+                return True, "", cookies, info_json
+            finally:
+                if browser is not None:
+                    try:
+                        await browser.stop()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.3)
+
+        try:
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return asyncio.run(_async())
+        except Exception as e:
+            logger.error("[zendriver] 人人字幕浏览器登录失败: %s", e)
+            return False, f"浏览器登录执行失败: {e}", {}, {}
+
+
 def checkin_yysub(site_dict: dict, tpl: dict) -> tuple[bool, str]:
     domain = format_domain(site_dict.get("domain"), default=tpl["default_domain"])
     username = (site_dict.get("username") or "").strip()
@@ -706,6 +849,24 @@ def checkin_yysub(site_dict: dict, tpl: dict) -> tuple[bool, str]:
 
     if username and password:
         login_url = f"{domain}{tpl['login_path']}"
+        # 站点近期给登录接口加了 Cloudflare Turnstile：先看登录页有没有控件，
+        # 有就直接走浏览器解令牌，别拿空令牌去撞接口（只会回「人机验证失败」）。
+        need_browser = False
+        try:
+            login_page = session.get(f"{domain}/user/login", timeout=REQUEST_TIMEOUT)
+            need_browser = "turnstile" in login_page.text.lower()
+        except Exception as e:
+            logger.warning("[%s] 检查登录页人机验证失败: %s", site_name, e)
+
+        if need_browser:
+            logger.info("[%s] 登录页要求人机验证 (Turnstile)，改用浏览器登录: %s", site_name, login_url)
+            ok, err, browser_cookies, info_json = _yysub_browser_login(domain, tpl, username, password)
+            if not ok:
+                logger.error("[%s] %s", site_name, err)
+                return False, err
+            session.cookies.update(browser_cookies)
+            return _yysub_result(site_name, username, tpl, info_json)
+
         login_data = {
             key: str(value).replace("{username}", username).replace("{password}", password)
             for key, value in tpl["login_body"].items()
@@ -740,30 +901,7 @@ def checkin_yysub(site_dict: dict, tpl: dict) -> tuple[bool, str]:
             info_json = res_info.json()
         except Exception:
             info_json = {}
-
-        status = info_json.get("status")
-        if status in tpl["unauth_status"]:
-            return False, "未登录或登录会话已失效 (status: 4001)"
-
-        data = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
-        usercount = data.get("usercount") if isinstance(data.get("usercount"), dict) else {}
-        userinfo = data.get("userinfo") if isinstance(data.get("userinfo"), dict) else {}
-
-        cont_login = usercount.get("cont_login")
-        point = userinfo.get("point")
-        nickname = userinfo.get("nickname") or username or "用户"
-
-        if any(_dig(info_json, field) is not None for field in tpl["success_fields"]):
-            msg = f"登录成功，用户 [{nickname}] 连续登录: {cont_login if cont_login is not None else '未知'} 天，人人钻: {point if point is not None else '未知'}"
-            logger.info("[%s] %s", site_name, msg)
-            return True, msg
-        elif status in tpl["ok_status"] or "uid" in str(data):
-            msg = f"登录成功 (返回状态: {status})"
-            logger.info("[%s] %s", site_name, msg)
-            return True, msg
-        else:
-            msg = info_json.get("info") or f"未知状态码: {status}"
-            return False, f"获取用户信息失败: {msg}"
+        return _yysub_result(site_name, username, tpl, info_json)
     except requests.exceptions.Timeout:
         logger.error("[%s] 请求用户信息接口超时", site_name)
         return False, f"请求用户信息超时 (超过 {REQUEST_TIMEOUT} 秒)"

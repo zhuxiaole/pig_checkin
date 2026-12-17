@@ -1175,6 +1175,100 @@ def test_failure_backoff_and_reschedule():
             conn.commit()
 
 
+def test_yysub_uses_browser_when_turnstile_present():
+    """人人字幕登录页带 Turnstile 时改走浏览器登录，用户信息解析照旧。"""
+    import json
+    import requests
+    from pig_checkin import checkin as ck
+
+    tpl = tl.get_template("yyets")
+
+    class Resp:
+        def __init__(self, text, status=200):
+            self.status_code = status
+            self.text = text
+            self.content = text.encode("utf-8")
+            self.headers = {"Content-Type": "text/html; charset=utf-8"}
+            self.history = []
+
+        def json(self):
+            return json.loads(self.text)
+
+    calls = {}
+    orig_get, orig_browser = requests.Session.get, ck._yysub_browser_login
+
+    def fake_get(self, url, **kw):
+        if url.endswith("/user/login"):
+            return Resp('<html><body><div class="cf-turnstile" data-sitekey="x"></div>'
+                        '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>')
+        raise AssertionError("不应走到 requests 的用户信息接口: " + url)
+
+    def fake_browser_login(domain, tpl_, username, password):
+        calls["browser"] = (domain, username, password)
+        info = {"status": 1, "data": {"usercount": {"cont_login": 1382},
+                                      "userinfo": {"nickname": "猪小乐", "point": "1181"}}}
+        return True, "", {"GINFO": "x"}, info
+
+    try:
+        requests.Session.get = fake_get
+        ck._yysub_browser_login = fake_browser_login
+        site = {"domain": tpl["default_domain"], "username": "猪小乐", "password": "pw",
+                "cookies": "", "name": "人人字幕组"}
+        ok, msg = ck.checkin_yysub(site, tpl)
+    finally:
+        requests.Session.get, ck._yysub_browser_login = orig_get, orig_browser
+
+    assert ok is True and "连续登录: 1382 天" in msg and "1181" in msg, msg
+    assert calls.get("browser") and calls["browser"][1] == "猪小乐"
+
+
+def test_yysub_plain_login_when_no_turnstile():
+    """老路径回归：登录页没有 turnstile 时仍走 requests 直接登录。"""
+    import json
+    import requests
+    from pig_checkin import checkin as ck
+
+    tpl = tl.get_template("yyets")
+
+    class Resp:
+        def __init__(self, payload, history=None):
+            self.status_code = 200
+            self._json = payload
+            self.text = json.dumps(payload)
+            self.content = self.text.encode("utf-8")
+            self.headers = {"Content-Type": "application/json"}
+            self.history = history or []
+
+        def json(self):
+            return self._json
+
+    posts = []
+    orig_get, orig_post = requests.Session.get, requests.Session.post
+    try:
+        def fake_get(self, url, **kw):
+            if url.endswith("/user/login"):
+                return Resp({})
+            if "getCurUserTopInfo" in url:
+                return Resp({"status": 1, "data": {"userinfo": {"nickname": "猪小乐", "point": "1"},
+                                                    "usercount": {"cont_login": "3"}}})
+            raise AssertionError(url)
+
+        def fake_post(self, url, data=None, **kw):
+            posts.append(url)
+            return Resp({"status": 1, "info": "登录成功！", "data": {"url_back": "/user/user/"}})
+
+        requests.Session.get = fake_get
+        requests.Session.post = fake_post
+        site = {"domain": tpl["default_domain"], "username": "猪小乐", "password": "pw",
+                "cookies": "", "name": "人人字幕组"}
+        ok, msg = ck.checkin_yysub(site, tpl)
+    finally:
+        requests.Session.get, requests.Session.post = orig_get, orig_post
+
+    assert ok is True and "连续登录: 3 天" in msg, msg
+    assert any("ajaxLogin" in u for u in posts), posts
+
+
 def test_scheduler_and_db():
     assert len(compute_next_run("fixed", "12:00")) == 19
     assert len(compute_next_run("random", "09:00")) == 19

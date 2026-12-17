@@ -175,15 +175,18 @@ BTSchool 同属 NexusPHP，但走的是老版「每日领取魔力」入口 `/in
 
 ### 3. `yysub` — yysub.cc 原生 JSON API（1 站）
 
-适用：YYeTs 人人字幕组。该站无 Cloudflare 防盾。
+适用：YYeTs 人人字幕组。该站无 Cloudflare 站点防盾，但登录接口已加 Turnstile。
 | 步骤 | 请求 | 参数位置与内容 |
 | :--- | :--- | :--- |
 | ⓪ 凭据校验 | — | `username` 或 `cookies` 至少配置其一，否则直接返回失败 |
-| ① 登录（可选，有账号密码时执行） | `POST {domain}/User/Login/ajaxLogin` | **Header**：`User-Agent`、`Referer={domain}/user/login`、`Origin={domain}`、`X-Requested-With: XMLHttpRequest`、`Accept: application/json, text/javascript, */*; q=0.01`<br>**Body**：`account`、`email`（均填账号）、`password`、`remember=1` |
-| ② 查询用户信息 | `GET {domain}/user/login/getCurUserTopInfo` | 复用步骤①会话 Cookie；依赖上一步返回的登录态 |
+| ① 登录（可选，有账号密码时执行） | 先 GET `{domain}/user/login` 看登录页是否带 `turnstile` 控件：<br>**没有** → `POST {domain}/User/Login/ajaxLogin`（requests 直接发）<br>**有** → 真实浏览器打开登录页等 Turnstile 令牌，页内 `fetch` POST 同接口 | **Header**：`User-Agent`、`Referer={domain}/user/login`、`Origin={domain}`、`X-Requested-With: XMLHttpRequest`<br>**Body**：`account`、`email`（均填账号）、`password`、`remember=1`；浏览器模式额外带 `turnstile_token`（页面解出的令牌） |
+| ② 查询用户信息 | `GET {domain}/user/login/getCurUserTopInfo` | 复用步骤①会话 Cookie；依赖上一步返回的登录态。浏览器模式里这一步也在页内 fetch 完成 |
 
 > ⚠ **域名必须带 `www`**：裸域 `yysub.cc` 会 301 到 `www.yysub.cc`，而 requests 在 301 时会把 POST 降级成 GET、丢掉登录体，服务端于是返回「帐号不能为空。」
 > 代码里两种情况都兜住了：默认域名用 www，且登录响应发生跳转时会自动向最终地址重新 POST 一次。
+>
+> ⚠ **登录页 Turnstile**：站点后来给登录接口加了 Cloudflare Turnstile，不带 `turnstile_token` 会回「人机验证失败，请稍后重试」。
+> 代码会自动检测登录页，带控件时用 zendriver（有头/Xvfb）解出令牌后在浏览器内提交登录，再把用户信息解析走同一条逻辑。
 
 **是否签到成功 / 登录成功**（依据返回 JSON）：
 
