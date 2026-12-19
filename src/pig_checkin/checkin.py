@@ -484,6 +484,8 @@ def _discuz_message_result(text: str, site_label: str, user_name: str, tpl: dict
             logger.info("[%s] 用户 [%s] 签到成功: %s", site_label, user_name, block)
             return True, f"用户 [{user_name}] 签到成功: {block}"
         if _contains_any(block, tpl["already_signed_keywords"]):
+            # 提示块可能来自「复检签到页」而不是原始回复：多看打卡成功只回「恭喜您，打卡成功！」，
+            # 3 秒后 JS 跳回签到页再拉一次时才看到「您今天已经打过卡了」。
             logger.info("[%s] 用户 [%s] 今日已签到过: %s", site_label, user_name, block)
             return True, f"用户 [{user_name}] 今日已签到过，无需重复签到"
         logger.warning("[%s] 签到返回提示: %s", site_label, block)
@@ -677,7 +679,30 @@ def checkin_discuz_dsu_paulsign(site_dict: dict, tpl: dict) -> tuple[bool, str]:
             logger.warning("[%s] 签到接口返回失败: %s", site_label, msg)
             return False, f"签到失败: {msg}"
 
+        if url_token_flow:
+            # 多看这类站打卡成功只回「恭喜您，打卡成功！」并 JS 3 秒后跳回签到页；
+            # 打卡未生效则原样返回签到页。两种情况都没有提示块可依赖，直接跟进一次签到页看按钮状态：
+            # 「点击打卡」→ 未生效；「今日已打卡」→ 成功。
+            try:
+                after = session.get(sign_page_url, timeout=REQUEST_TIMEOUT).content.decode(encoding, errors="replace")
+            except Exception:
+                after = ""
+            if after and _contains_any(after, tpl["already_signed_page_keywords"]):
+                # 直接重新拉签到页看按钮状态最可靠：打卡后按钮变「今日已打卡」，未生效仍是「点击打卡」。
+                # 原回复如果只有提示块（如「恭喜您，打卡成功！」），先延后到下面统一判定。
+                if re.search(r'class="btna"[^>]*>点击打卡', after):
+                    logger.warning("[%s] 打卡后重新获取签到页，按钮仍是「点击打卡」，本次未生效", site_label)
+                    return False, "签到未生效（服务端返回的仍是可打卡页面）"
+                orig_block = _discuz_message_block(sign_text, tpl)
+                if orig_block and _contains_any(orig_block, tpl["already_signed_keywords"]):
+                    logger.info("[%s] 用户 [%s] 今日已签到过: %s", site_label, user_name, orig_block)
+                    return True, f"用户 [{user_name}] 今日已签到过，无需重复签到"
+                msg = orig_block or "页面已显示今日已打卡"
+                logger.info("[%s] 用户 [%s] 签到成功: %s", site_label, user_name, msg)
+                return True, f"用户 [{user_name}] 签到成功: {msg}"
+
         return _discuz_message_result(sign_text, site_label, user_name, tpl)
+
     except requests.exceptions.Timeout:
         logger.error("[%s] 提交签到表单超时 (超过 %d 秒)", site_label, REQUEST_TIMEOUT)
         return False, f"签到提交超时 (超过 {REQUEST_TIMEOUT} 秒)"

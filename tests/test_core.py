@@ -318,14 +318,19 @@ def test_discuz_already_signed_needs_no_token():
         ok, msg = checkin_discuz_dsu_paulsign(site, tpl)
         assert ok is True and "今日已签到" in msg, msg
 
-        # ③ 未打卡 + 服务端把签到页原样吐回（令牌没生效）→ 必须报失败，不能谎报已签到
+        # ③ 未打卡 + 服务端把签到页原样吐回，且复check仍是「点击打卡」→ 必须报失败，不能谎报已签到
         sent.pop("sign_url", None)
         sent["page"] = UNSIGNED
         sent["reply"] = UNSIGNED
         ok, msg = checkin_discuz_dsu_paulsign(site, tpl)
         assert ok is False and "未生效" in msg, msg
 
-        # ③′ 打卡成功但服务端直接重渲染签到页（令牌还在、按钮已变成「今日已打卡」）→ 判成功
+        # ③′ 打卡成功只回提示、签到页按钮已变「今日已打卡」→ 判成功
+        sent.pop("sign_url", None)
+        sent["page"] = SIGNED
+        sent["reply"] = SUCCESS
+        ok, msg = checkin_discuz_dsu_paulsign(site, tpl)
+        assert ok is True and "打卡成功" in msg, msg
         sent.pop("sign_url", None)
         sent["page"] = UNSIGNED
         sent["reply"] = SIGNED
